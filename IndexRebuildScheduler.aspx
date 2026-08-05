@@ -52,7 +52,8 @@
         public DateTime? StartUtc;
         public DateTime? EndUtc;
         public double? DurationSeconds;
-        public long? DocumentCount;
+        public long? DocumentCount;    // live "processed so far" while running; final count when done
+        public long? Total;            // total to process (from the job), when known
         public string Error;
     }
 
@@ -134,6 +135,24 @@
         catch { return null; }
     }
 
+    // Read the live progress the rebuild job reports (items processed / total).
+    static void UpdateProgressFromJob(IndexJob job, dynamic sitecoreJob)
+    {
+        try
+        {
+            var status = sitecoreJob.Status;
+            if (status == null) return;
+            long processed = status.Processed;
+            long total = status.Total;
+            lock (_lock)
+            {
+                job.DocumentCount = processed;
+                job.Total = total > 0 ? total : (long?)null;
+            }
+        }
+        catch { /* status not yet available */ }
+    }
+
     // ---- actions ---------------------------------------------------------
     static object StartRebuilds(string csvIndexes)
     {
@@ -213,6 +232,7 @@
                 endUtc = j.EndUtc.HasValue ? j.EndUtc.Value.ToString("o") : null,
                 durationSeconds = j.DurationSeconds,
                 documentCount = j.DocumentCount,
+                total = j.Total,
                 error = j.Error
             }).ToList();
 
@@ -268,13 +288,21 @@
 
                     var job = IndexCustodian.FullRebuild(index);   // hands off to Sitecore's job engine
                     while (job != null && !job.IsDone)
+                    {
+                        UpdateProgressFromJob(next, job);          // live "processed so far"
                         Thread.Sleep(500);
+                    }
 
                     sw.Stop();
                     lock (_lock)
                     {
                         next.DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
-                        next.DocumentCount = SafeDocCount(index);
+                        // Prefer the index's own reported document count; fall back to the
+                        // job's final processed count if the summary is unavailable.
+                        long? finalCount = SafeDocCount(index);
+                        if (finalCount == null && job != null && job.Status != null)
+                            finalCount = job.Status.Processed;
+                        next.DocumentCount = finalCount;
                         next.EndUtc = DateTime.UtcNow;
                         next.Status = "Completed";
                         _lastMessage = "Completed " + next.Name + " in " + next.DurationSeconds + "s.";
@@ -416,7 +444,7 @@
                     <table>
                         <thead>
                             <tr><th style="width:40px;">#</th><th>Index</th><th style="width:110px;">Status</th>
-                                <th style="width:110px;">Duration</th><th style="width:110px;">Documents</th></tr>
+                                <th style="width:110px;">Duration</th><th style="width:150px;">Documents processed</th></tr>
                         </thead>
                         <tbody id="board"><tr><td colspan="5" class="muted">No jobs yet.</td></tr></tbody>
                     </table>
@@ -500,7 +528,14 @@
                 } else {
                     dur = fmtDur(j.durationSeconds);
                 }
-                var docs = (j.documentCount != null) ? Number(j.documentCount).toLocaleString() : '&mdash;';
+                var docs;
+                if (j.documentCount == null) {
+                    docs = '&mdash;';
+                } else if (j.status === 'Running' && j.total != null) {
+                    docs = Number(j.documentCount).toLocaleString() + ' / ' + Number(j.total).toLocaleString();
+                } else {
+                    docs = Number(j.documentCount).toLocaleString();
+                }
                 var err = j.error ? '<div class="err">' + esc(j.error) + '</div>' : '';
                 return '<tr><td class="muted">' + (i + 1) + '</td>' +
                     '<td class="name">' + esc(j.name) + err + '</td>' +
