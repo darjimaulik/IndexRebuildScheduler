@@ -54,6 +54,7 @@
         public double? DurationSeconds;
         public long? DocumentCount;    // live "processed so far" while running; final count when done
         public long? Total;            // total to process (from the job), when known
+        public bool External;          // true = a rebuild we did NOT start (adopted from Sitecore)
         public string Error;
     }
 
@@ -87,6 +88,7 @@
             {
                 case "indexes": WriteJson(GetAllIndexNames()); break;
                 case "start":   WriteJson(StartRebuilds(Request["indexes"])); break;
+                case "remove":  WriteJson(RemoveFromQueue(Request["index"])); break;
                 case "stop":    WriteJson(RequestStop()); break;
                 case "clear":   WriteJson(ClearBoard()); break;
                 case "status":  WriteJson(GetStatus()); break;
@@ -114,19 +116,26 @@
             .ToList();
     }
 
-    // True if ANY index anywhere is currently rebuilding (ours or external).
-    static bool AnyRebuildRunning()
+    // Names of every index Sitecore currently reports as rebuilding (ours or external).
+    static HashSet<string> GetRebuildingNames()
     {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var idx in ContentSearchManager.Indexes)
             {
                 if (IndexCustodian.IsRebuilding(idx))
-                    return true;
+                    set.Add(idx.Name);
             }
         }
         catch { /* ignore transient enumeration errors */ }
-        return false;
+        return set;
+    }
+
+    // True if ANY index anywhere is currently rebuilding (ours or external).
+    static bool AnyRebuildRunning()
+    {
+        return GetRebuildingNames().Count > 0;
     }
 
     static long? SafeDocCount(ISearchIndex index)
@@ -154,6 +163,10 @@
     }
 
     // ---- actions ---------------------------------------------------------
+    // Enqueue indexes. Always allowed -- even while a rebuild is running. The
+    // worker starts them one at a time and never overlaps a running rebuild, so
+    // "don't start a new one while one is running" is enforced at start time,
+    // not at queue time.
     static object StartRebuilds(string csvIndexes)
     {
         var requested = (csvIndexes ?? "")
@@ -166,36 +179,101 @@
         if (requested.Count == 0)
             return new { ok = false, message = "No indexes selected." };
 
-        // Requirement: if any rebuild is already running, do NOT start.
-        if (AnyRebuildRunning())
-            return new { ok = false, message = "An index rebuild is already running. Not starting a new one." };
-
         var valid = new HashSet<string>(GetAllIndexNames(), StringComparer.OrdinalIgnoreCase);
+        bool needStart = false;
+        int added = 0, skipped = 0;
 
         lock (_lock)
         {
-            if (_workerRunning)
-                return new { ok = false, message = "The scheduler is already processing a queue." };
-
-            _stopRequested = false;
             foreach (var name in requested)
             {
-                if (!valid.Contains(name)) continue;
-                // skip if already queued/running from a previous unfinished set
+                if (!valid.Contains(name)) { skipped++; continue; }
+                // skip if already queued or running (ours or adopted)
                 if (_jobs.Any(j => j.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
                                    && (j.Status == "Queued" || j.Status == "Running")))
-                    continue;
+                { skipped++; continue; }
                 _jobs.Add(new IndexJob { Name = name, Status = "Queued" });
+                added++;
             }
 
-            _lastMessage = "Queued " + requested.Count + " index(es).";
-            _workerRunning = true;
+            _lastMessage = added > 0
+                ? ("Queued " + added + " index(es)" + (skipped > 0 ? " (" + skipped + " already queued/running)." : "."))
+                : "Nothing added — selected indexes are already queued or running.";
+
+            if (added > 0 && !_workerRunning)
+            {
+                _workerRunning = true;
+                _stopRequested = false;
+                needStart = true;
+            }
         }
 
-        var t = new Thread(WorkerLoop) { IsBackground = true, Name = "IndexRebuildScheduler" };
-        t.Start();
+        if (needStart)
+        {
+            var t = new Thread(WorkerLoop) { IsBackground = true, Name = "IndexRebuildScheduler" };
+            t.Start();
+        }
 
+        return new { ok = true, message = _lastMessage, added = added };
+    }
+
+    // Remove a not-yet-started index from the queue.
+    static object RemoveFromQueue(string name)
+    {
+        name = (name ?? "").Trim();
+        if (name.Length == 0)
+            return new { ok = false, message = "No index specified." };
+
+        lock (_lock)
+        {
+            var job = _jobs.FirstOrDefault(j =>
+                j.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && j.Status == "Queued");
+            if (job == null)
+                return new { ok = false, message = "'" + name + "' is not in the queue (only not-yet-started items can be removed)." };
+            _jobs.Remove(job);
+            _lastMessage = "Removed " + name + " from the queue.";
+        }
         return new { ok = true, message = _lastMessage };
+    }
+
+    // Reflect on the board any rebuild Sitecore reports that the scheduler is not
+    // already tracking as Running (e.g. an in-flight rebuild that survived a
+    // redeploy / app-pool recycle, or one started from the Sitecore control panel).
+    static void ReconcileExternal(HashSet<string> rebuilding)
+    {
+        lock (_lock)
+        {
+            // adopted rebuilds that have since finished -> mark completed
+            foreach (var j in _jobs.Where(j => j.External && j.Status == "Running").ToList())
+            {
+                if (!rebuilding.Contains(j.Name))
+                {
+                    j.Status = "Completed";
+                    j.EndUtc = DateTime.UtcNow;
+                    if (j.StartUtc.HasValue)
+                        j.DurationSeconds = Math.Round((j.EndUtc.Value - j.StartUtc.Value).TotalSeconds, 1);
+                }
+            }
+
+            // newly-seen rebuilds we aren't already tracking as Running -> adopt
+            foreach (var name in rebuilding)
+            {
+                bool trackedRunning = _jobs.Any(j =>
+                    j.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && j.Status == "Running");
+                if (trackedRunning) continue;
+
+                var adopted = new IndexJob
+                {
+                    Name = name,
+                    Status = "Running",
+                    External = true,
+                    StartUtc = DateTime.UtcNow   // approximate: first time we saw it
+                };
+                try { adopted.DocumentCount = ContentSearchManager.GetIndex(name).Summary.NumberOfDocuments; }
+                catch { }
+                _jobs.Insert(0, adopted); // show it at the top
+            }
+        }
     }
 
     static object RequestStop()
@@ -208,20 +286,22 @@
         return new { ok = true, message = _lastMessage };
     }
 
+    // Clear only finished rows; queued/running entries are left untouched.
     static object ClearBoard()
     {
         lock (_lock)
         {
-            if (_workerRunning)
-                return new { ok = false, message = "Cannot clear while the scheduler is running." };
-            _jobs.Clear();
-            _lastMessage = "Board cleared.";
+            int removed = _jobs.RemoveAll(j => j.Status == "Completed" || j.Status == "Failed");
+            _lastMessage = removed > 0 ? ("Cleared " + removed + " finished row(s).")
+                                       : "Nothing to clear.";
         }
         return new { ok = true, message = _lastMessage };
     }
 
     static object GetStatus()
     {
+        var rebuilding = GetRebuildingNames();   // one scan, reused below
+        ReconcileExternal(rebuilding);           // surface rebuilds we didn't start (survives redeploys)
         lock (_lock)
         {
             var jobs = _jobs.Select(j => new
@@ -233,6 +313,7 @@
                 durationSeconds = j.DurationSeconds,
                 documentCount = j.DocumentCount,
                 total = j.Total,
+                external = j.External,
                 error = j.Error
             }).ToList();
 
@@ -241,7 +322,7 @@
                 ok = true,
                 workerRunning = _workerRunning,
                 stopRequested = _stopRequested,
-                anyRebuildRunning = AnyRebuildRunning(),
+                anyRebuildRunning = rebuilding.Count > 0,
                 message = _lastMessage,
                 serverTimeUtc = DateTime.UtcNow.ToString("o"),
                 jobs = jobs
@@ -259,9 +340,26 @@
                 IndexJob next;
                 lock (_lock)
                 {
-                    if (_stopRequested) break;
+                    // Deciding to exit and clearing _workerRunning happen under the
+                    // SAME lock as the queue check, so an index enqueued concurrently
+                    // either is seen here or (re)starts the worker in StartRebuilds.
+                    if (_stopRequested)
+                    {
+                        _workerRunning = false;
+                        _stopRequested = false;
+                        _lastMessage = "Stopped. " + _jobs.Count(j => j.Status == "Completed") + " completed, "
+                                     + _jobs.Count(j => j.Status == "Failed") + " failed"
+                                     + (_jobs.Any(j => j.Status == "Queued") ? ", " + _jobs.Count(j => j.Status == "Queued") + " left queued." : ".");
+                        return;
+                    }
                     next = _jobs.FirstOrDefault(j => j.Status == "Queued");
-                    if (next == null) break;
+                    if (next == null)
+                    {
+                        _workerRunning = false;
+                        _lastMessage = "Idle. " + _jobs.Count(j => j.Status == "Completed") + " completed, "
+                                     + _jobs.Count(j => j.Status == "Failed") + " failed.";
+                        return;
+                    }
                 }
 
                 // Never start while any rebuild is running (ours already can't
@@ -324,14 +422,9 @@
         }
         finally
         {
-            lock (_lock)
-            {
-                _workerRunning = false;
-                _stopRequested = false;
-                if (!_jobs.Any(j => j.Status == "Queued"))
-                    _lastMessage = "Idle. " + _jobs.Count(j => j.Status == "Completed") + " completed, "
-                                 + _jobs.Count(j => j.Status == "Failed") + " failed.";
-            }
+            // Safety net: normal exits already cleared these under lock above; this
+            // covers the stop-path breaks and any unexpected exception.
+            lock (_lock) { _workerRunning = false; _stopRequested = false; }
         }
     }
 
@@ -394,6 +487,11 @@
                border:1px solid #dbe4ff; margin-bottom:12px; min-height:18px; }
         .banner { padding:10px 12px; border-radius:8px; font-size:12.5px; margin-bottom:12px; display:none; }
         .banner.on { display:block; background:var(--running-bg); border:1px solid #f0d9a8; color:#7a4d00; }
+        .ext { font-weight:600; font-size:9.5px; text-transform:uppercase; letter-spacing:.3px;
+               color:#7a4d00; opacity:.85; }
+        .rm { padding:2px 9px; line-height:1; font-size:15px; border-radius:6px; color:var(--failed);
+              border-color:#f0c9c5; }
+        .rm:hover { background:var(--failed-bg); }
         .muted { color:var(--muted); }
         .err { color:var(--failed); font-size:12px; }
         .search { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:7px; margin-bottom:8px; }
@@ -406,7 +504,7 @@
     </header>
 
     <div class="wrap">
-        <div id="runningBanner" class="banner">A rebuild is currently running &mdash; new rebuilds are blocked until it finishes.</div>
+        <div id="runningBanner" class="banner">A rebuild is currently running &mdash; new selections are added to the queue and will start automatically once it finishes.</div>
         <div id="message" class="msg">Loading&hellip;</div>
 
         <div class="grid">
@@ -421,7 +519,7 @@
                     </div>
                     <div id="idxlist" class="idxlist"></div>
                     <div class="toolbar" style="margin-top:12px;">
-                        <button id="btnStart" class="primary" onclick="start()">Start rebuild</button>
+                        <button id="btnStart" class="primary" onclick="start()">Add to queue</button>
                         <button id="btnStop" onclick="stop()">Stop after current</button>
                     </div>
                 </div>
@@ -443,10 +541,11 @@
                     </div>
                     <table>
                         <thead>
-                            <tr><th style="width:40px;">#</th><th>Index</th><th style="width:110px;">Status</th>
-                                <th style="width:110px;">Duration</th><th style="width:150px;">Documents processed</th></tr>
+                            <tr><th style="width:40px;">#</th><th>Index</th><th style="width:120px;">Status</th>
+                                <th style="width:100px;">Duration</th><th style="width:150px;">Documents processed</th>
+                                <th style="width:60px;"></th></tr>
                         </thead>
-                        <tbody id="board"><tr><td colspan="5" class="muted">No jobs yet.</td></tr></tbody>
+                        <tbody id="board"><tr><td colspan="6" class="muted">No jobs yet.</td></tr></tbody>
                     </table>
                 </div>
             </div>
@@ -499,6 +598,12 @@
         }
         function stop() { api('stop').then(refresh); }
         function clearBoard() { api('clear').then(function (r) { if (!r.ok) alert(r.message); refresh(); }); }
+        function removeFromQueue(name) {
+            api('remove', 'index=' + encodeURIComponent(name)).then(function (r) {
+                if (!r.ok) alert(r.message);
+                refresh();
+            });
+        }
 
         function fmtDur(sec) {
             if (sec == null) return '&mdash;';
@@ -537,21 +642,28 @@
                     docs = Number(j.documentCount).toLocaleString();
                 }
                 var err = j.error ? '<div class="err">' + esc(j.error) + '</div>' : '';
+                var tag = j.external ? ' <span class="ext" title="Started outside this scheduler">external</span>' : '';
+                var badgeLabel = j.status + tag;
+                var action = (j.status === 'Queued')
+                    ? '<button class="rm" title="Remove from queue" onclick="removeFromQueue(\'' +
+                      j.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + '\')">&times;</button>'
+                    : '';
                 return '<tr><td class="muted">' + (i + 1) + '</td>' +
                     '<td class="name">' + esc(j.name) + err + '</td>' +
-                    '<td><span class="badge ' + cls + '">' + j.status + '</span></td>' +
-                    '<td>' + dur + '</td><td>' + docs + '</td></tr>';
+                    '<td><span class="badge ' + cls + '">' + badgeLabel + '</span></td>' +
+                    '<td>' + dur + '</td><td>' + docs + '</td>' +
+                    '<td>' + action + '</td></tr>';
             });
 
             document.getElementById('board').innerHTML = rows.length ? rows.join('') :
-                '<tr><td colspan="5" class="muted">No jobs yet.</td></tr>';
+                '<tr><td colspan="6" class="muted">No jobs yet.</td></tr>';
             document.getElementById('cQueued').textContent = q;
             document.getElementById('cRunning').textContent = run;
             document.getElementById('cDone').textContent = done;
             document.getElementById('cFail').textContent = fail;
             document.getElementById('cTotal').innerHTML = fmtDur(total);
 
-            document.getElementById('btnStart').disabled = st.workerRunning;
+            document.getElementById('btnStart').disabled = false; // queueing is always allowed
             document.getElementById('btnStop').disabled = !st.workerRunning || st.stopRequested;
         }
 
