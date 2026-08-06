@@ -44,25 +44,77 @@
 
 <script runat="server">
 
-    // ---- shared state (process-wide singleton) ---------------------------
-    class IndexJob
+    // ---- shared state (APP-DOMAIN-WIDE, survives .aspx recompiles) --------
+    //
+    // Why Application state instead of page-class statics:
+    // Replacing this .aspx recompiles it into a NEW type with FRESH statics,
+    // but the previous version's background worker thread keeps running in the
+    // same app domain against ITS OWN statics -> a "ghost" queue. Application
+    // is a single object for the whole app domain, shared across every
+    // recompiled version of the page, so there is ever only ONE queue and ONE
+    // worker. Everything is stored with plain BCL types (List/Dictionary) so
+    // objects created by one page version can be read by another (type identity
+    // holds only for framework types, not page-defined ones).
+    //
+    // Keys: IRS_Gate (lock object), IRS_Jobs (List<Dictionary<string,object>>),
+    //       IRS_Ctl  (Dictionary<string,object>: workerRunning, stopRequested, message)
+    // A job row dictionary uses exactly the field names the client expects:
+    //   name, status, startUtc, endUtc, durationSeconds, documentCount, total, external, error
+
+    static HttpApplicationState App;
+
+    static void EnsureState()
     {
-        public string Name;
-        public string Status;          // Queued | Running | Completed | Failed
-        public DateTime? StartUtc;
-        public DateTime? EndUtc;
-        public double? DurationSeconds;
-        public long? DocumentCount;    // live "processed so far" while running; final count when done
-        public long? Total;            // total to process (from the job), when known
-        public bool External;          // true = a rebuild we did NOT start (adopted from Sitecore)
-        public string Error;
+        if (App["IRS_Gate"] != null) return;
+        App.Lock();
+        try
+        {
+            if (App["IRS_Gate"] == null)
+            {
+                App["IRS_Jobs"] = new List<Dictionary<string, object>>();
+                App["IRS_Ctl"] = new Dictionary<string, object>
+                {
+                    { "workerRunning", false }, { "stopRequested", false }, { "message", "" }
+                };
+                App["IRS_Gate"] = new object(); // set last: its presence means fully initialised
+            }
+        }
+        finally { App.UnLock(); }
     }
 
-    static readonly object _lock = new object();
-    static readonly List<IndexJob> _jobs = new List<IndexJob>();
-    static bool _workerRunning;
-    static bool _stopRequested;
-    static string _lastMessage = "";
+    static object Gate { get { return App["IRS_Gate"]; } }
+    static List<Dictionary<string, object>> Jobs { get { return (List<Dictionary<string, object>>)App["IRS_Jobs"]; } }
+    static Dictionary<string, object> Ctl { get { return (Dictionary<string, object>)App["IRS_Ctl"]; } }
+
+    // ---- helpers (callers hold lock(Gate) unless noted) ------------------
+    static bool GetFlag(string k) { object v; return Ctl.TryGetValue(k, out v) && v is bool && (bool)v; }
+    static void SetFlag(string k, bool v) { Ctl[k] = v; }
+    static void SetMsg(string m) { Ctl["message"] = m; }
+    static string GetMsg() { object v; return Ctl.TryGetValue("message", out v) ? (v as string ?? "") : ""; }
+    static string MsgSnapshot() { lock (Gate) { return GetMsg(); } }
+
+    static Dictionary<string, object> NewJob(string name, string status)
+    {
+        return new Dictionary<string, object>
+        {
+            { "name", name }, { "status", status }, { "startUtc", null }, { "endUtc", null },
+            { "durationSeconds", null }, { "documentCount", null }, { "total", null },
+            { "external", false }, { "error", null }
+        };
+    }
+
+    static string St(Dictionary<string, object> j) { return (string)j["status"]; }
+    static string Nm(Dictionary<string, object> j) { return (string)j["name"]; }
+    static bool IsExternal(Dictionary<string, object> j) { object v; return j.TryGetValue("external", out v) && v is bool && (bool)v; }
+
+    // Compact "N completed, M failed[, K left queued]." for status messages. Caller holds lock.
+    static string Summary()
+    {
+        int c = Jobs.Count(j => St(j) == "Completed");
+        int f = Jobs.Count(j => St(j) == "Failed");
+        int q = Jobs.Count(j => St(j) == "Queued");
+        return c + " completed, " + f + " failed" + (q > 0 ? ", " + q + " left queued." : ".");
+    }
 
     // ----------------------------------------------------------------------
     protected void Page_Load(object sender, EventArgs e)
@@ -75,6 +127,9 @@
             Response.End();
             return;
         }
+
+        if (App == null) App = this.Application; // same singleton across all page versions
+        EnsureState();
 
         string action = (Request["action"] ?? "").ToLowerInvariant();
         if (string.IsNullOrEmpty(action)) return; // render the HTML shell
@@ -145,7 +200,7 @@
     }
 
     // Read the live progress the rebuild job reports (items processed / total).
-    static void UpdateProgressFromJob(IndexJob job, dynamic sitecoreJob)
+    static void UpdateProgressFromJob(Dictionary<string, object> jobRow, dynamic sitecoreJob)
     {
         try
         {
@@ -153,10 +208,10 @@
             if (status == null) return;
             long processed = status.Processed;
             long total = status.Total;
-            lock (_lock)
+            lock (Gate)
             {
-                job.DocumentCount = processed;
-                job.Total = total > 0 ? total : (long?)null;
+                jobRow["documentCount"] = (long?)processed;
+                jobRow["total"] = total > 0 ? (long?)total : null;
             }
         }
         catch { /* status not yet available */ }
@@ -183,27 +238,27 @@
         bool needStart = false;
         int added = 0, skipped = 0;
 
-        lock (_lock)
+        lock (Gate)
         {
             foreach (var name in requested)
             {
                 if (!valid.Contains(name)) { skipped++; continue; }
                 // skip if already queued or running (ours or adopted)
-                if (_jobs.Any(j => j.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
-                                   && (j.Status == "Queued" || j.Status == "Running")))
+                if (Jobs.Any(j => Nm(j).Equals(name, StringComparison.OrdinalIgnoreCase)
+                                   && (St(j) == "Queued" || St(j) == "Running")))
                 { skipped++; continue; }
-                _jobs.Add(new IndexJob { Name = name, Status = "Queued" });
+                Jobs.Add(NewJob(name, "Queued"));
                 added++;
             }
 
-            _lastMessage = added > 0
+            SetMsg(added > 0
                 ? ("Queued " + added + " index(es)" + (skipped > 0 ? " (" + skipped + " already queued/running)." : "."))
-                : "Nothing added — selected indexes are already queued or running.";
+                : "Nothing added — selected indexes are already queued or running.");
 
-            if (added > 0 && !_workerRunning)
+            if (added > 0 && !GetFlag("workerRunning"))
             {
-                _workerRunning = true;
-                _stopRequested = false;
+                SetFlag("workerRunning", true);
+                SetFlag("stopRequested", false);
                 needStart = true;
             }
         }
@@ -214,7 +269,7 @@
             t.Start();
         }
 
-        return new { ok = true, message = _lastMessage, added = added };
+        return new { ok = true, message = MsgSnapshot(), added = added };
     }
 
     // Remove a not-yet-started index from the queue.
@@ -224,106 +279,97 @@
         if (name.Length == 0)
             return new { ok = false, message = "No index specified." };
 
-        lock (_lock)
+        lock (Gate)
         {
-            var job = _jobs.FirstOrDefault(j =>
-                j.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && j.Status == "Queued");
+            var job = Jobs.FirstOrDefault(j =>
+                Nm(j).Equals(name, StringComparison.OrdinalIgnoreCase) && St(j) == "Queued");
             if (job == null)
                 return new { ok = false, message = "'" + name + "' is not in the queue (only not-yet-started items can be removed)." };
-            _jobs.Remove(job);
-            _lastMessage = "Removed " + name + " from the queue.";
+            Jobs.Remove(job);
+            SetMsg("Removed " + name + " from the queue.");
         }
-        return new { ok = true, message = _lastMessage };
+        return new { ok = true, message = MsgSnapshot() };
     }
 
     // Reflect on the board any rebuild Sitecore reports that the scheduler is not
     // already tracking as Running (e.g. an in-flight rebuild that survived a
-    // redeploy / app-pool recycle, or one started from the Sitecore control panel).
+    // redeploy, or one started from the Sitecore control panel).
     static void ReconcileExternal(HashSet<string> rebuilding)
     {
-        lock (_lock)
+        lock (Gate)
         {
             // adopted rebuilds that have since finished -> mark completed
-            foreach (var j in _jobs.Where(j => j.External && j.Status == "Running").ToList())
+            foreach (var j in Jobs.Where(j => IsExternal(j) && St(j) == "Running").ToList())
             {
-                if (!rebuilding.Contains(j.Name))
+                if (!rebuilding.Contains(Nm(j)))
                 {
-                    j.Status = "Completed";
-                    j.EndUtc = DateTime.UtcNow;
-                    if (j.StartUtc.HasValue)
-                        j.DurationSeconds = Math.Round((j.EndUtc.Value - j.StartUtc.Value).TotalSeconds, 1);
+                    j["status"] = "Completed";
+                    var end = DateTime.UtcNow;
+                    j["endUtc"] = end.ToString("o");
+                    object su;
+                    if (j.TryGetValue("startUtc", out su) && su is string)
+                    {
+                        DateTime start = DateTime.Parse((string)su, null,
+                            System.Globalization.DateTimeStyles.RoundtripKind);
+                        j["durationSeconds"] = Math.Round((end - start).TotalSeconds, 1);
+                    }
                 }
             }
 
             // newly-seen rebuilds we aren't already tracking as Running -> adopt
             foreach (var name in rebuilding)
             {
-                bool trackedRunning = _jobs.Any(j =>
-                    j.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && j.Status == "Running");
+                bool trackedRunning = Jobs.Any(j =>
+                    Nm(j).Equals(name, StringComparison.OrdinalIgnoreCase) && St(j) == "Running");
                 if (trackedRunning) continue;
 
-                var adopted = new IndexJob
-                {
-                    Name = name,
-                    Status = "Running",
-                    External = true,
-                    StartUtc = DateTime.UtcNow   // approximate: first time we saw it
-                };
-                try { adopted.DocumentCount = ContentSearchManager.GetIndex(name).Summary.NumberOfDocuments; }
+                var adopted = NewJob(name, "Running");
+                adopted["external"] = true;
+                adopted["startUtc"] = DateTime.UtcNow.ToString("o"); // approximate: first time we saw it
+                try { adopted["documentCount"] = (long?)ContentSearchManager.GetIndex(name).Summary.NumberOfDocuments; }
                 catch { }
-                _jobs.Insert(0, adopted); // show it at the top
+                Jobs.Insert(0, adopted); // show it at the top
             }
         }
     }
 
     static object RequestStop()
     {
-        lock (_lock)
+        lock (Gate)
         {
-            _stopRequested = true;
-            _lastMessage = "Stop requested. The current rebuild will finish; no further indexes will start.";
+            SetFlag("stopRequested", true);
+            SetMsg("Stop requested. The current rebuild will finish; no further indexes will start.");
         }
-        return new { ok = true, message = _lastMessage };
+        return new { ok = true, message = MsgSnapshot() };
     }
 
     // Clear only finished rows; queued/running entries are left untouched.
     static object ClearBoard()
     {
-        lock (_lock)
+        lock (Gate)
         {
-            int removed = _jobs.RemoveAll(j => j.Status == "Completed" || j.Status == "Failed");
-            _lastMessage = removed > 0 ? ("Cleared " + removed + " finished row(s).")
-                                       : "Nothing to clear.";
+            int removed = Jobs.RemoveAll(j => St(j) == "Completed" || St(j) == "Failed");
+            SetMsg(removed > 0 ? ("Cleared " + removed + " finished row(s).") : "Nothing to clear.");
         }
-        return new { ok = true, message = _lastMessage };
+        return new { ok = true, message = MsgSnapshot() };
     }
 
     static object GetStatus()
     {
         var rebuilding = GetRebuildingNames();   // one scan, reused below
         ReconcileExternal(rebuilding);           // surface rebuilds we didn't start (survives redeploys)
-        lock (_lock)
+        lock (Gate)
         {
-            var jobs = _jobs.Select(j => new
-            {
-                name = j.Name,
-                status = j.Status,
-                startUtc = j.StartUtc.HasValue ? j.StartUtc.Value.ToString("o") : null,
-                endUtc = j.EndUtc.HasValue ? j.EndUtc.Value.ToString("o") : null,
-                durationSeconds = j.DurationSeconds,
-                documentCount = j.DocumentCount,
-                total = j.Total,
-                external = j.External,
-                error = j.Error
-            }).ToList();
-
+            // Snapshot (copy list + each row) so serialisation can't collide with
+            // the worker mutating a row on its own thread.
+            var jobs = Jobs.Select(j => new Dictionary<string, object>(j)).ToList();
             return new
             {
                 ok = true,
-                workerRunning = _workerRunning,
-                stopRequested = _stopRequested,
+                workerRunning = GetFlag("workerRunning"),
+                stopRequested = GetFlag("stopRequested"),
                 anyRebuildRunning = rebuilding.Count > 0,
-                message = _lastMessage,
+                message = GetMsg(),
                 serverTimeUtc = DateTime.UtcNow.ToString("o"),
                 jobs = jobs
             };
@@ -337,27 +383,24 @@
         {
             while (true)
             {
-                IndexJob next;
-                lock (_lock)
+                Dictionary<string, object> next;
+                lock (Gate)
                 {
-                    // Deciding to exit and clearing _workerRunning happen under the
+                    // Deciding to exit and clearing workerRunning happen under the
                     // SAME lock as the queue check, so an index enqueued concurrently
                     // either is seen here or (re)starts the worker in StartRebuilds.
-                    if (_stopRequested)
+                    if (GetFlag("stopRequested"))
                     {
-                        _workerRunning = false;
-                        _stopRequested = false;
-                        _lastMessage = "Stopped. " + _jobs.Count(j => j.Status == "Completed") + " completed, "
-                                     + _jobs.Count(j => j.Status == "Failed") + " failed"
-                                     + (_jobs.Any(j => j.Status == "Queued") ? ", " + _jobs.Count(j => j.Status == "Queued") + " left queued." : ".");
+                        SetFlag("workerRunning", false);
+                        SetFlag("stopRequested", false);
+                        SetMsg("Stopped. " + Summary());
                         return;
                     }
-                    next = _jobs.FirstOrDefault(j => j.Status == "Queued");
+                    next = Jobs.FirstOrDefault(j => St(j) == "Queued");
                     if (next == null)
                     {
-                        _workerRunning = false;
-                        _lastMessage = "Idle. " + _jobs.Count(j => j.Status == "Completed") + " completed, "
-                                     + _jobs.Count(j => j.Status == "Failed") + " failed.";
+                        SetFlag("workerRunning", false);
+                        SetMsg("Idle. " + Summary());
                         return;
                     }
                 }
@@ -366,22 +409,29 @@
                 // overlap, but this also blocks on externally-triggered rebuilds).
                 while (AnyRebuildRunning())
                 {
-                    if (_stopRequested) return;
+                    bool stop; lock (Gate) { stop = GetFlag("stopRequested"); }
+                    if (stop) { lock (Gate) { SetFlag("workerRunning", false); SetFlag("stopRequested", false); } return; }
                     Thread.Sleep(1000);
                 }
 
-                lock (_lock)
+                lock (Gate)
                 {
-                    if (_stopRequested) break;
-                    next.Status = "Running";
-                    next.StartUtc = DateTime.UtcNow;
-                    _lastMessage = "Rebuilding " + next.Name + " ...";
+                    if (GetFlag("stopRequested"))
+                    {
+                        SetFlag("workerRunning", false);
+                        SetFlag("stopRequested", false);
+                        SetMsg("Stopped. " + Summary());
+                        return;
+                    }
+                    next["status"] = "Running";
+                    next["startUtc"] = DateTime.UtcNow.ToString("o");
+                    SetMsg("Rebuilding " + Nm(next) + " ...");
                 }
 
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    var index = ContentSearchManager.GetIndex(next.Name);
+                    var index = ContentSearchManager.GetIndex(Nm(next));
                     if (index == null) throw new InvalidOperationException("Index not found.");
 
                     var job = IndexCustodian.FullRebuild(index);   // hands off to Sitecore's job engine
@@ -392,30 +442,30 @@
                     }
 
                     sw.Stop();
-                    lock (_lock)
+                    lock (Gate)
                     {
-                        next.DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
+                        next["durationSeconds"] = Math.Round(sw.Elapsed.TotalSeconds, 1);
                         // Prefer the index's own reported document count; fall back to the
                         // job's final processed count if the summary is unavailable.
                         long? finalCount = SafeDocCount(index);
                         if (finalCount == null && job != null && job.Status != null)
                             finalCount = job.Status.Processed;
-                        next.DocumentCount = finalCount;
-                        next.EndUtc = DateTime.UtcNow;
-                        next.Status = "Completed";
-                        _lastMessage = "Completed " + next.Name + " in " + next.DurationSeconds + "s.";
+                        next["documentCount"] = finalCount;
+                        next["endUtc"] = DateTime.UtcNow.ToString("o");
+                        next["status"] = "Completed";
+                        SetMsg("Completed " + Nm(next) + " in " + next["durationSeconds"] + "s.");
                     }
                 }
                 catch (Exception ex)
                 {
                     sw.Stop();
-                    lock (_lock)
+                    lock (Gate)
                     {
-                        next.DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
-                        next.EndUtc = DateTime.UtcNow;
-                        next.Status = "Failed";
-                        next.Error = ex.Message;
-                        _lastMessage = "Failed " + next.Name + ": " + ex.Message;
+                        next["durationSeconds"] = Math.Round(sw.Elapsed.TotalSeconds, 1);
+                        next["endUtc"] = DateTime.UtcNow.ToString("o");
+                        next["status"] = "Failed";
+                        next["error"] = ex.Message;
+                        SetMsg("Failed " + Nm(next) + ": " + ex.Message);
                     }
                 }
             }
@@ -423,8 +473,8 @@
         finally
         {
             // Safety net: normal exits already cleared these under lock above; this
-            // covers the stop-path breaks and any unexpected exception.
-            lock (_lock) { _workerRunning = false; _stopRequested = false; }
+            // covers any unexpected exception escaping the loop.
+            lock (Gate) { SetFlag("workerRunning", false); SetFlag("stopRequested", false); }
         }
     }
 
