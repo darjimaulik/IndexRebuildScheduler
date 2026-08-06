@@ -1,469 +1,380 @@
-﻿<%@ Page Language="c#" Inherits="Sitecore.sitecore.admin.AdminPage" EnableEventValidation="false" AutoEventWireup="true" %>
+<%@ Page Language="c#" Inherits="Sitecore.sitecore.admin.AdminPage" EnableEventValidation="false" AutoEventWireup="true" %>
 
-<%@ Import Namespace="System.Globalization " %>
+<%@ Import Namespace="System" %>
+<%@ Import Namespace="System.Collections.Generic" %>
+<%@ Import Namespace="System.Linq" %>
+<%@ Import Namespace="System.Text" %>
+<%@ Import Namespace="System.Globalization" %>
 <%@ Import Namespace="Sitecore" %>
-<%@ Import Namespace="Sitecore.DependencyInjection" %>
-<%@ Import Namespace="Sitecore.Abstractions" %>
-<%@ Import Namespace="System.Reflection" %>
-<%@ Import Namespace="Sitecore.Collections " %>
-<%@ Import Namespace="Newtonsoft.Json" %>
-<%@ Import namespace="Microsoft.Extensions.DependencyInjection" %>
-<%@ Import namespace="Sitecore.ContentSearch" %>
-<%@ Import namespace="Sitecore.ContentSearch.Maintenance" %>
-<%@ Import namespace="Sitecore.ContentSearch.Summary" %>
+<%@ Import Namespace="Sitecore.ContentSearch" %>
+<%@ Import Namespace="Sitecore.ContentSearch.Maintenance" %>
+<%@ Import Namespace="Sitecore.ContentSearch.Summary" %>
 
 <%--
+================================================================================
+  Sitecore Index Status Viewer
+  ------------------------------------------------------------------------------
+  Read-only companion to IndexRebuildScheduler.aspx. Lists every index and,
+  for each, whether a FULL rebuild has ever been performed, how long that
+  rebuild took, when the index was last updated, throughput, and document count.
 
-    Name: Maulik Darji
-    Idea: I have created a Sitecore Index viewer.
-            Added: XXXX XXXX
+  Original idea: Maulik Darji. Reworked: cleaner data model, safe timezone
+  handling, explicit "Full rebuild" column, sortable headers, live filter, and
+  a shared nav that links to the Rebuild Scheduler.
 
+  Deploy alongside the scheduler in: <webroot>\sitecore\admin\
+  Security: inherits Sitecore's AdminPage + CheckSecurity (admin login required).
+================================================================================
 --%>
 
-
-
-<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0 Transitional//EN">
+<!DOCTYPE html>
 <html>
-<head>
-    <title>Index Viewer by Maulik Darji</title>
-    <link rel="Stylesheet" type="text/css" href="/sitecore/shell/themes/standard/default/WebFramework.css" />
-    <link rel="Stylesheet" type="text/css" href="./default.css" />
-
-    <style type="text/css">
-        body {
-            background-color: #fff;
-            font-size: 12px;
+<head runat="server">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sitecore Index Status</title>
+    <style>
+        :root {
+            --bg:#f4f5f7; --card:#fff; --ink:#1b1f24; --muted:#6b7480; --line:#e3e6ea;
+            --accent:#d0021b; --done:#1a7f4b; --done-bg:#e7f6ed; --warn:#b26a00; --warn-bg:#fff4e0;
+            --fail:#c0281d; --fail-bg:#fdecea;
         }
-
-        .content {
-            background-color: #fff;
-            margin: 0 auto;
-        }
-
-        hr {
-            border: 1px solid #000;
-        }
-
-        table {
-            width: 100%;
-            margin: 0 auto;
-        }
-
-        td {
-            border-spacing: 1px;
-            border-collapse: collapse;
-            padding: 2px;
-            /*color: #000*/
-        }
-
-        thead {
-            background-color: antiquewhite;
-            font-weight: bold;
-        }
-
-        .category {
-            width: 50px;
-        }
-
-        .indexname {
-            width: 200px;
-            word-break: break-all;
-        }
-
-        .status, .queuetime, .processed , .documentcount{
-            width: 120px;
-            text-align: center;
-        }
-        .lastupdate {
-            width: 160px;
-            text-align: center;
-        }
-        .number {
-            width: 80px;
-        }
-
-
-
-        .wf-container {
-            width: 90% !important;
-            margin: 0 auto;
-        }
-
-
-
-        .divTitle {
-            padding: 10px;
-            background-color: #fff;
-            border-bottom: solid 1px #aaa;
-            border-top: solid 1px white;
-            text-align: center;
-        }
+        * { box-sizing:border-box; }
+        body { margin:0; font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;
+               background:var(--bg); color:var(--ink); font-size:14px; }
+        header { background:#1b1f24; color:#fff; padding:14px 24px; display:flex;
+                 align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; }
+        header h1 { margin:0; font-size:18px; font-weight:600; }
+        header .sub { color:#aeb6c0; font-size:12px; margin-top:3px; }
+        nav a { color:#cfd6de; text-decoration:none; font-size:13px; padding:7px 12px;
+                border:1px solid #3a414c; border-radius:7px; margin-left:8px; }
+        nav a:hover { background:#2a2f37; color:#fff; }
+        nav a.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+        .wrap { max-width:1240px; margin:20px auto; padding:0 20px; }
+        .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+                box-shadow:0 1px 3px rgba(0,0,0,.05); }
+        .card .body { padding:14px 16px; }
+        .stat { display:flex; gap:26px; flex-wrap:wrap; margin-bottom:14px; }
+        .stat .n { font-size:22px; font-weight:700; display:block; }
+        .stat .l { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; }
+        .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+        .search { flex:1; min-width:220px; padding:8px 10px; border:1px solid var(--line); border-radius:7px; }
+        .refresh { font-size:12px; color:var(--muted); }
+        .refresh a { color:var(--accent); text-decoration:none; margin:0 3px; }
+        .refresh a.sel { font-weight:700; text-decoration:underline; }
+        table { width:100%; border-collapse:collapse; }
+        th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
+        th { font-size:11px; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); white-space:nowrap; }
+        th a { color:var(--muted); text-decoration:none; }
+        th a:hover { color:var(--ink); }
+        td.name { font-family:Consolas,monospace; font-size:12.5px; word-break:break-all; }
+        td.num { text-align:right; font-variant-numeric:tabular-nums; }
+        .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:600; }
+        .b-yes { color:var(--done); background:var(--done-bg); }
+        .b-no  { color:var(--fail); background:var(--fail-bg); }
+        .muted { color:var(--muted); }
+        .foot { color:var(--muted); font-size:12px; margin-top:10px; }
     </style>
+    <script type="text/javascript">
+        // Auto-refresh: reload after ?refresh=<seconds>, preserving the URL.
+        (function () {
+            var m = /[?&]refresh=(\d+)/.exec(location.search);
+            if (m && parseInt(m[1], 10) > 0) {
+                setTimeout(function () { location.href = location.href; }, parseInt(m[1], 10) * 1000);
+            }
+        })();
+        function filterRows() {
+            var q = document.getElementById('search').value.toLowerCase();
+            var rows = document.querySelectorAll('#tbl tbody tr');
+            for (var i = 0; i < rows.length; i++) {
+                var n = rows[i].getAttribute('data-name') || '';
+                rows[i].style.display = n.indexOf(q) >= 0 ? '' : 'none';
+            }
+        }
+    </script>
 </head>
-<body style="font-size: 14px">
-
-    <form id="Form1" runat="server" class="wf-container">
-        <div class="wf-content content">
-            <div class="divTitle">
-                <h1>
-                    <a href="/sitecore/admin/">Administration Tools</a> - Index Viewer - by Maulik Darji
-                </h1>
-                <br />
-                <asp:Literal runat="server" ID="lt"></asp:Literal>
-
-                <br />
-
-                <asp:Literal runat="server" ID="ltlMessage"></asp:Literal>
-
-                <br />
-                <asp:Button ID="btnRefresh" runat="server" Text="Refresh" BackColor="Green" ForeColor="White" Width="100px" Height="30px" />
-                <br />
-                
-                <%
-                    int iRefresh = 0;
-                    int.TryParse(this.Request.QueryString["refresh"], out iRefresh);
-
-                    string strRefresh = "";
-                    if (iRefresh != 0)
-                    {
-                        strRefresh = $"refresh={iRefresh}";
-                    }
-
-
-                    string strSortQS = this.Request.QueryString["sort"];
-                    string strSort = "";
-                    if (string.IsNullOrEmpty(strSortQS))
-                    {
-                        strSort = "&sort=updated";
-                    }
-                %>
-               
-                <a href='indexstatus.aspx?<%=strRefresh%><%=strSort %>' class='refresh-link'>Change Sorting</a>
+<body>
+    <form id="Form1" runat="server">
+        <header>
+            <div>
+                <h1>Sitecore Index Status</h1>
+                <div class="sub">Read-only view &middot; full-rebuild history, timing &amp; document counts</div>
             </div>
+            <nav>
+                <a href="IndexRebuildScheduler.aspx">Rebuild Scheduler</a>
+                <a href="IndexStatus.aspx" class="active">Index Status</a>
+                <a href="/sitecore/admin/">Admin Tools</a>
+            </nav>
+        </header>
 
-            <script type="text/javascript">
-                function getQueryString() {
-                    var result = {}, queryString = location.search.substring(1), re = /([^&=]+)=([^&]*)/g, m;
-                    while (m = re.exec(queryString)) {
-                        result[decodeURIComponent(m[1])] = decodeURIComponent(m[2]);
-                    }
+        <div class="wrap">
+            <div class="card">
+                <div class="body">
+                    <div class="stat">
+                        <div><span id="sTotal" class="n"><asp:Literal runat="server" ID="ltTotal" /></span><span class="l">Indexes</span></div>
+                        <div><span class="n"><asp:Literal runat="server" ID="ltRebuilt" /></span><span class="l">Full-rebuilt</span></div>
+                        <div><span class="n"><asp:Literal runat="server" ID="ltNever" /></span><span class="l">Never rebuilt</span></div>
+                        <div><span class="n"><asp:Literal runat="server" ID="ltDocs" /></span><span class="l">Total documents</span></div>
+                    </div>
 
-                    return result;
-                }
+                    <div class="bar">
+                        <input id="search" class="search" placeholder="Filter indexes&hellip;" oninput="filterRows()" />
+                        <span class="refresh"><asp:Literal runat="server" ID="ltRefresh" /></span>
+                    </div>
 
-                var str = getQueryString()["refresh"];
-                if (str != undefined) {
-                    c = parseInt(str) * 1000;
-                    setTimeout("document.location.href = document.location.href;", c);
-                }
-            </script>
+                    <table id="tbl">
+                        <thead>
+                            <tr>
+                                <th style="width:40px;">#</th>
+                                <asp:Literal runat="server" ID="ltHeaders" />
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <asp:Literal runat="server" ID="ltRows" />
+                        </tbody>
+                    </table>
 
-            <div class="divTitle">
-                <div <%--style="float: left; width: 200px; padding-top: 4px"--%>>
-                    <h2>Index Status</h2>
+                    <div class="foot"><asp:Literal runat="server" ID="ltFoot" /></div>
                 </div>
-
-                <div style="clear: both; height: 1px">&nbsp;</div>
             </div>
-            <div >
-
-                <asp:Repeater ID="repIndexes" runat="server" DataSource="<%# GetIndexes %>" OnItemDataBound="repIndexes_ItemDataBound">
-                    <HeaderTemplate>
-                        <table>
-                            <thead>
-                                <td class="number">No</td>
-                                <td class="indexname">Index Name</td>
-                                <td class="status">Status</td>
-                            <td class="lastupdate">Rebuild Time</td>
-                            <td class="lastupdate">Last Updated</td>
-                                <td class="processed">Item Processed per Second</td>
-                                <td class="documentcount">Document Count</td>
-                            </thead>
-                    </HeaderTemplate>
-                    <FooterTemplate>
-                        </table>
-
-                        <asp:Label ID="lblEmptyData" Text="No Data To Display" runat="server" Visible="false"> </asp:Label>
-
-                    </FooterTemplate>
-                    <ItemTemplate>
-                        <tr style="background-color: white; color: <%# GetJobColor((Container.DataItem as LocalSearchIndex)) %>" title="<%# GetJobText((Container.DataItem as LocalSearchIndex)) %>">
-                            <td class="number"><%# Container.ItemIndex + 1 %></td>
-                            <td class="name">
-                                <%# DataBinder.Eval(Container,"DataItem.IndexName") %>
-                            </td>
-                            <td class="status">
-                                <%# Sitecore.StringUtil.Clip((Container.DataItem as LocalSearchIndex).Status, 50, true) %>
-                            </td>
-                            <td class="status">
-                                <%# DataBinder.Eval(Container,"DataItem.RebuildTime") %>
-                            </td>
-                            <td class="indexedat">
-                                <%# DataBinder.Eval(Container,"DataItem.LastIndexedAt") %>
-                            </td>
-                            <td class="processtime">
-                                <%# DataBinder.Eval(Container,"DataItem.ItemProcessTime") %>
-                            </td>
-                            <td class="doccount">
-                                <%# DataBinder.Eval(Container,"DataItem.DocumentCount") %>
-                            </td>
-
-                        </tr>
-<%--                        IndexName = index.Name,
-                        Status = "",
-                        RebuildTime = FormatBuildTime(indexRebuildTime),
-                        LastIndexedAt = GetLastUpdated(index),
-                        ItemProcessTime = rebuildThroughputTime.ToString(),
-                        DocumentCount = indexSummary.NumberOfDocuments--%>
-
-                    </ItemTemplate>
-                </asp:Repeater>
-            </div>
-
-            <br />
-            <hr />
-
         </div>
-
-
     </form>
 </body>
 </html>
 
 <script runat="server">
 
-    void Page_Load(object sender, System.EventArgs e)
-    {
-        repIndexes.DataBind();
-
-        StringBuilder stringBuilder = new StringBuilder();
-        this.ShowRefreshStatus(stringBuilder);
-        this.lt.Text = stringBuilder.ToString();
-    }
-
     protected override void OnInit(EventArgs e)
-
     {
-
-        CheckSecurity(true); //Required!
-
+        CheckSecurity(true); // admin-only (required)
         base.OnInit(e);
     }
 
-
-    private string GetIndexDisplay()
+    void Page_Load(object sender, EventArgs e)
     {
-        //        ISearchIndex[] array = ContentSearchManager.Indexes.Where<ISearchIndex>((Func<ISearchIndex, bool>) (index => this._indexState.IsIndexOn(index.Name))).ToArray<ISearchIndex>();
+        string sort = (Request.QueryString["sort"] ?? "name").ToLowerInvariant();
+        string dir = (Request.QueryString["dir"] ?? "asc").ToLowerInvariant();
+        if (dir != "desc") dir = "asc";
 
-        ISearchIndex[] array = ContentSearchManager.Indexes.ToArray<ISearchIndex>();
-        string result = $"<h3>Index List</h3><ul>";
+        var rows = BuildRows();
 
-        foreach (var index in array)
+        // ---- sort ----
+        Func<LocalSearchIndex, object> key;
+        switch (sort)
         {
-            result += $"<li>{index.Name} - Build Time is {FormatBuildTime(GetIndexRebuildTime(index))}</li>"; // Customize output
+            case "rebuild": key = r => r.FullRebuild ? 1 : 0; break;
+            case "duration": key = r => r.RebuildTimeMs ?? -1; break;
+            case "updated": key = r => r.LastUpdatedUtc ?? DateTime.MinValue; break;
+            case "throughput": key = r => r.ThroughputPerSec; break;
+            case "docs": key = r => r.DocumentCount; break;
+            default: sort = "name"; key = r => r.IndexName; break;
         }
-        result += "</ul>";
+        rows = (dir == "desc" ? rows.OrderByDescending(key) : rows.OrderBy(key))
+               .ThenBy(r => r.IndexName).ToList();
 
+        // ---- summary ----
+        ltTotal.Text = rows.Count.ToString();
+        ltRebuilt.Text = rows.Count(r => r.FullRebuild).ToString();
+        ltNever.Text = rows.Count(r => !r.FullRebuild).ToString();
+        ltDocs.Text = rows.Sum(r => r.DocumentCount).ToString("N0");
+
+        ltHeaders.Text = BuildHeaders(sort, dir);
+        ltRefresh.Text = BuildRefreshNav(sort, dir);
+        ltRows.Text = BuildRowsHtml(rows);
+        ltFoot.Text = "Last loaded: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                      " &middot; times shown in " + TimeZoneLabel + ".";
+    }
+
+    // ---- rendering -------------------------------------------------------
+    private string BuildHeaders(string sort, string dir)
+    {
+        var sb = new StringBuilder();
+        sb.Append(SortTh("Index name", "name", sort, dir, null));
+        sb.Append(SortTh("Full rebuild", "rebuild", sort, dir, null));
+        sb.Append(SortTh("Last rebuild time", "duration", sort, dir, null));
+        sb.Append(SortTh("Last updated", "updated", sort, dir, null));
+        sb.Append(SortTh("Items / sec", "throughput", sort, dir, "num"));
+        sb.Append(SortTh("Documents", "docs", sort, dir, "num"));
+        return sb.ToString();
+    }
+
+    private string SortTh(string label, string key, string curSort, string curDir, string cls)
+    {
+        string nextDir = (curSort == key && curDir == "asc") ? "desc" : "asc";
+        string arrow = curSort == key ? (curDir == "asc" ? " &#9650;" : " &#9660;") : "";
+        string refreshQs = RefreshQs();
+        string href = string.Format("IndexStatus.aspx?sort={0}&dir={1}{2}", key, nextDir, refreshQs);
+        string style = cls == "num" ? " style=\"text-align:right\"" : "";
+        return string.Format("<th{0}><a href='{1}'>{2}{3}</a></th>", style, href, label, arrow);
+    }
+
+    private string BuildRowsHtml(List<LocalSearchIndex> rows)
+    {
+        if (rows.Count == 0)
+            return "<tr><td colspan='7' class='muted'>No indexes found.</td></tr>";
+
+        var sb = new StringBuilder();
+        int i = 1;
+        foreach (var r in rows)
+        {
+            string badge = r.FullRebuild
+                ? "<span class='badge b-yes'>Yes</span>"
+                : "<span class='badge b-no'>Never</span>";
+            sb.AppendFormat(
+                "<tr data-name='{0}'>" +
+                "<td class='muted'>{1}</td>" +
+                "<td class='name'>{2}</td>" +
+                "<td>{3}</td>" +
+                "<td>{4}</td>" +
+                "<td>{5}</td>" +
+                "<td class='num'>{6}</td>" +
+                "<td class='num'>{7}</td>" +
+                "</tr>",
+                Enc(r.IndexName.ToLowerInvariant()), i++, Enc(r.IndexName), badge,
+                r.RebuildDuration, r.LastUpdatedDisplay, r.ThroughputDisplay,
+                r.DocumentCount.ToString("N0"));
+        }
+        return sb.ToString();
+    }
+
+    private string BuildRefreshNav(string sort, string dir)
+    {
+        int cur; int.TryParse(Request.QueryString["refresh"], out cur);
+        var sb = new StringBuilder("Auto-refresh: ");
+        Action<string, int> add = (label, secs) =>
+        {
+            string sel = cur == secs ? " sel" : "";
+            string href = string.Format("IndexStatus.aspx?sort={0}&dir={1}{2}",
+                sort, dir, secs > 0 ? "&refresh=" + secs : "");
+            sb.AppendFormat("<a class='{0}' href='{1}'>{2}</a>", sel.Trim(), href, label);
+        };
+        add("Off", 0);
+        foreach (int s in new[] { 5, 10, 30, 60 }) add(s + "s", s);
+        return sb.ToString();
+    }
+
+    private string RefreshQs()
+    {
+        int cur; int.TryParse(Request.QueryString["refresh"], out cur);
+        return cur > 0 ? "&refresh=" + cur : "";
+    }
+
+    private static string Enc(string s) { return HttpUtility.HtmlEncode(s ?? ""); }
+
+    // ---- data ------------------------------------------------------------
+    private List<LocalSearchIndex> BuildRows()
+    {
+        var result = new List<LocalSearchIndex>();
+        foreach (var index in ContentSearchManager.Indexes)
+        {
+            int? rebuildMs = GetIndexRebuildTime(index);
+            long docCount = 0;
+            try
+            {
+                var summary = GetIndexSummary(index);
+                if (summary != null) docCount = summary.NumberOfDocuments;
+            }
+            catch { /* summary unavailable for this index */ }
+
+            bool fullRebuilt = rebuildMs.HasValue && rebuildMs.Value > 0;
+            float throughput = GetThroughput(docCount, rebuildMs ?? 0);
+            DateTime? updatedUtc = GetLastUpdatedUtc(index);
+
+            result.Add(new LocalSearchIndex
+            {
+                IndexName = index.Name,
+                FullRebuild = fullRebuilt,
+                RebuildTimeMs = rebuildMs,
+                RebuildDuration = fullRebuilt ? FormatDuration(rebuildMs) : "<span class='muted'>&mdash;</span>",
+                LastUpdatedUtc = updatedUtc,
+                LastUpdatedDisplay = FormatLocal(updatedUtc),
+                ThroughputPerSec = throughput,
+                ThroughputDisplay = throughput > 0 ? Math.Round(throughput).ToString("N0")
+                                                   : "<span class='muted'>&mdash;</span>",
+                DocumentCount = docCount
+            });
+        }
         return result;
-        //this.BuildIndexList((IReadOnlyCollection<ISearchIndex>) array);
-        //this.BuildStatistic(array);
-
     }
-
-    public ICollection<LocalSearchIndex> GetIndexes
-    {
-        get
-        {
-            var AllIndexes = ContentSearchManager.Indexes.ToArray<ISearchIndex>();
-            var sortQuery = Request.QueryString["sort"];
-            // Response.Write(sortQuery);
-
-            var ReturnIndexes = new List<LocalSearchIndex>();
-            var sortIndexes = new List<ISearchIndex>();
-            if (!string.IsNullOrEmpty( sortQuery) && sortQuery.ToLower() == "updated")
-            {
-                sortIndexes = AllIndexes.OrderByDescending(i => GetLastUpdated(i)).ToList();
-            }
-            else
-            {
-                sortIndexes = AllIndexes.OrderBy(i => i.Name).ToList();
-            }
-            foreach (var index in sortIndexes)
-            {
-
-                int? indexRebuildTime = GetIndexRebuildTime(index);
-                ISearchIndexSummary indexSummary = this.GetIndexSummary(index);
-                if (indexSummary == null)
-                    continue;
-                float rebuildThroughputTime = GetRebuildThroughputTime(indexSummary.NumberOfDocuments, indexRebuildTime ?? 0);
-
-                var localIndex = new LocalSearchIndex
-                {
-                    IndexName = index.Name,
-                    Status = FormatBuildTime(indexRebuildTime) == " Never Run " ? "Never Run" : "Index Built",
-                    RebuildTime = FormatBuildTime(indexRebuildTime),
-                    LastIndexedAt = GetLastUpdated(index),
-                    ItemProcessTime = rebuildThroughputTime.ToString(),
-                    DocumentCount = indexSummary.NumberOfDocuments
-                };
-                ReturnIndexes.Add(localIndex);
-            }
-            return ReturnIndexes;
-        }
-    }
-
 
     private static int? GetIndexRebuildTime(ISearchIndex index)
     {
         string s = index.PropertyStore.Get(IndexProperties.RebuildTime);
-        int result;
-        return string.IsNullOrEmpty(s) ? new int?() : new int?(int.TryParse(s, out result) ? result : 0);
-    }
-    private static DateTime? GetLastUpdated(ISearchIndex index)
-    {
-        string isoDate = index.PropertyStore.Get(IndexProperties.LastUpdatedKey);
-        DateTime dtUpdated = string.IsNullOrEmpty(isoDate) ? new DateTime() : DateUtil.IsoDateToDateTime(isoDate, DateTime.MinValue);
-
-        TimeZoneInfo easternZone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
-        return TimeZoneInfo.ConvertTimeFromUtc(dtUpdated, easternZone);
+        int v;
+        if (string.IsNullOrEmpty(s)) return null;
+        return int.TryParse(s, out v) ? v : 0;
     }
 
-    private static float GetRebuildThroughputTime(long numberOfDocuments, int indexRebuildTime)
+    private static DateTime? GetLastUpdatedUtc(ISearchIndex index)
     {
-        long num1 = numberOfDocuments;
-        int num2 = indexRebuildTime / 1000;
-        return num1 < 1L || num2 < 1 ? 0.0f : (float) num1 * 1f / (float) num2;
-    }
-    protected void repIndexes_ItemDataBound(object sender, RepeaterItemEventArgs e)
-    {
-        if (repIndexes.Items.Count < 1)
-        {
-            if (e.Item.ItemType == ListItemType.Footer)
-            {
-                Label lblFooter = (Label)e.Item.FindControl("lblEmptyData");
-                lblFooter.Visible = true;
-            }
-        }
+        string iso = index.PropertyStore.Get(IndexProperties.LastUpdatedKey);
+        if (string.IsNullOrEmpty(iso)) return null;
+        DateTime dt = DateUtil.IsoDateToDateTime(iso, DateTime.MinValue);
+        return dt == DateTime.MinValue ? (DateTime?)null : dt; // stored as UTC
     }
 
     private ISearchIndexSummary GetIndexSummary(ISearchIndex index)
     {
-
-        if (!(index is IIndexSummarySource indexSummarySource))
-            throw new InvalidOperationException("Cannot get summary for the '" + index.Name + "' index.");
-        return indexSummarySource.GetClient()?.RequestSummary();
+        var src = index as IIndexSummarySource;
+        if (src == null) return null;
+        var client = src.GetClient();
+        return client == null ? null : client.RequestSummary();
     }
 
-    protected string GetJobText(LocalSearchIndex index)
+    private static float GetThroughput(long docs, int rebuildMs)
     {
-        //return "Maulik";
-        return $"{index.IndexName}\n\n{index.Status}\n\n{GetJobMessages(index)}";
+        int secs = rebuildMs / 1000;
+        return (docs < 1 || secs < 1) ? 0f : (float)docs / secs;
     }
 
-    protected string GetJobMessages(LocalSearchIndex index)
+    // ---- formatting ------------------------------------------------------
+    private static string FormatDuration(int? ms)
     {
-        return "";
+        if (!ms.HasValue || ms.Value <= 0) return "<span class='muted'>&mdash;</span>";
+        double sec = ms.Value / 1000.0;
+        if (sec < 1) return ms.Value + " ms";
+        if (sec < 120) return Math.Round(sec, 1) + " s";
+        double min = sec / 60.0;
+        if (min < 60) return Math.Round(min, 1) + " min";
+        return Math.Round(min / 60.0, 2) + " hr";
     }
-    protected string GetJobColor(LocalSearchIndex index)
+
+    // Lazily resolved display timezone: prefer Eastern, fall back to UTC if the
+    // OS has no such zone (avoids the original page throwing on some servers).
+    private static TimeZoneInfo _tz;
+    private static bool _tzResolved;
+    private static TimeZoneInfo DisplayTz
     {
-        if (index.Status == "Never Run")
+        get
         {
-            return "#731111";
-        }
-
-
-        //if (job.IsDone)
-        //{
-        return "#737373";
-        //}
-        //else if (job.Status.State == JobState.Queued)
-        //{
-        //    return "#00f";
-        //}
-        //return "Green";
-    }
-
-
-
-
-
-
-
-    protected void ShowRefreshStatus(StringBuilder stringBuilder)
-    {
-        int result;
-        int.TryParse(this.Request.QueryString["refresh"], out result);
-        stringBuilder.Append(string.Format("Last updated: {0}. ", (object)DateTime.Now.ToString((IFormatProvider)CultureInfo.InvariantCulture)));
-        int[] numArray = new int[7] { 1, 2, 5, 10, 20, 30, 60 };
-        stringBuilder.Append(string.Format("<br />Refresh each <a href='indexstatus.aspx' class='refresh-link {0}'>No Refresh</a>", result == 0 ? (object)"refresh-selected" : (object)string.Empty));
-
-        string strSortQS = this.Request.QueryString["sort"];
-        string strSort = "";
-        if (!string.IsNullOrEmpty(strSortQS))
-        {
-            strSort = "&sort=updated";
-        }
-
-        foreach (int num in numArray)
-        {
-            string strResult = result == num ? "refresh-selected" : string.Empty;
-            string strLink = $", <a href='indexstatus.aspx?refresh={num}{strSort}' class='refresh-link {strResult}'>{num} sec</a>";
-            //string strLink = string.Format(", <a href='indexstatus.aspx?refresh={0}' class='refresh-link {1}'>{0} sec</a>", (object)num, (object)strResult);
-            stringBuilder.Append(strLink);
-        }
-        stringBuilder.Append("<br /><br />");
-    }
-
-    private string FormatBuildTime(int? buildTimeMs)
-    {
-        if (buildTimeMs.HasValue)
-        {
-            int? nullable1 = buildTimeMs;
-            int num1 = 0;
-            if (!(nullable1.GetValueOrDefault() == num1 & nullable1.HasValue))
+            if (!_tzResolved)
             {
-                nullable1 = buildTimeMs;
-                int? nullable2 = nullable1.HasValue ? new int?(nullable1.GetValueOrDefault() / 1000) : new int?();
-                nullable1 = nullable2;
-                int num2 = 120;
-                if (nullable1.GetValueOrDefault() < num2 & nullable1.HasValue)
-                {
-                    nullable1 = buildTimeMs;
-                    return string.Format("{0} {1}", (object) (nullable1.HasValue ? new int?(nullable1.GetValueOrDefault() / 1000) : new int?()), "seconds");
-                }
-                nullable1 = nullable2;
-                int num3 = 120;
-                if (nullable1.GetValueOrDefault() >= num3 & nullable1.HasValue)
-                {
-                    nullable1 = nullable2;
-                    int num4 = 3600;
-                    if (nullable1.GetValueOrDefault() < num4 & nullable1.HasValue)
-                    {
-                        nullable1 = buildTimeMs;
-                        return string.Format("{0} {1}", (object) (nullable1.HasValue ? new int?(nullable1.GetValueOrDefault() / 1000 / 60) : new int?()), ("minutes"));
-                    }
-                }
-                nullable1 = nullable2;
-                int num5 = 3600;
-                if (nullable1.GetValueOrDefault() >= num5 & nullable1.HasValue)
-                {
-                    nullable1 = buildTimeMs;
-                    return string.Format("{0} {1}", (object) (nullable1.HasValue ? new int?(nullable1.GetValueOrDefault() / 1000 / 60 / 60) : new int?()), ("hours"));
-                }
-                nullable1 = buildTimeMs;
-                return string.Format("{0} {1}", (object) (nullable1.HasValue ? new int?(nullable1.GetValueOrDefault() / 1000) : new int?()), ("seconds"));
+                try { _tz = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"); }
+                catch { _tz = null; }
+                _tzResolved = true;
             }
+            return _tz;
         }
-        return " " + "Never Run" + " ";
+    }
+    private static string TimeZoneLabel { get { return DisplayTz != null ? "Eastern time" : "UTC"; } }
+
+    private static string FormatLocal(DateTime? utc)
+    {
+        if (!utc.HasValue) return "<span class='muted'>Never</span>";
+        DateTime shown = DisplayTz != null ? TimeZoneInfo.ConvertTimeFromUtc(utc.Value, DisplayTz) : utc.Value;
+        return shown.ToString("yyyy-MM-dd HH:mm");
     }
 
     public class LocalSearchIndex
     {
         public string IndexName { get; set; }
-        public string Status{ get; set; }
-        public string RebuildTime{ get; set; }
-        public DateTime? LastIndexedAt { get; set; }
-        public string ItemProcessTime { get; set; }
+        public bool FullRebuild { get; set; }
+        public int? RebuildTimeMs { get; set; }
+        public string RebuildDuration { get; set; }
+        public DateTime? LastUpdatedUtc { get; set; }
+        public string LastUpdatedDisplay { get; set; }
+        public float ThroughputPerSec { get; set; }
+        public string ThroughputDisplay { get; set; }
         public long DocumentCount { get; set; }
     }
 
