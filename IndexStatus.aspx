@@ -103,6 +103,7 @@
             <nav>
                 <a href="IndexRebuildScheduler.aspx">Rebuild Scheduler</a>
                 <a href="IndexStatus.aspx" class="active">Index Status</a>
+                <a href="IndexQueueProcess.aspx">Queue Process</a>
                 <a href="/sitecore/admin/">Admin Tools</a>
             </nav>
         </header>

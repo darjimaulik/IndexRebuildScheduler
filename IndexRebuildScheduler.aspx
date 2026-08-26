@@ -496,9 +496,14 @@
         * { box-sizing: border-box; }
         body { margin: 0; font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
                background: var(--bg); color: var(--ink); font-size: 14px; }
-        header { background:#1b1f24; color:#fff; padding:16px 24px; }
+        header { background:#1b1f24; color:#fff; padding:14px 24px; display:flex;
+                 align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; }
         header h1 { margin:0; font-size:18px; font-weight:600; }
         header p { margin:4px 0 0; color:#aeb6c0; font-size:12px; }
+        nav a { color:#cfd6de; text-decoration:none; font-size:13px; padding:7px 12px;
+                border:1px solid #3a414c; border-radius:7px; margin-left:8px; }
+        nav a:hover { background:#2a2f37; color:#fff; }
+        nav a.active { background:var(--accent); border-color:var(--accent); color:#fff; }
         .wrap { max-width: 1180px; margin: 20px auto; padding: 0 20px; }
         .grid { display:grid; grid-template-columns: 360px 1fr; gap:20px; }
         @media (max-width: 900px){ .grid{ grid-template-columns:1fr; } }
@@ -549,8 +554,16 @@
 </head>
 <body>
     <header>
-        <h1>Sitecore Index Rebuild Scheduler</h1>
-        <p>Sequential, one-at-a-time index rebuilds &middot; Sitecore 10.2 + Solr</p>
+        <div>
+            <h1>Sitecore Index Rebuild Scheduler</h1>
+            <p>Sequential, one-at-a-time index rebuilds &middot; Sitecore 10.2 + Solr</p>
+        </div>
+        <nav>
+            <a href="IndexRebuildScheduler.aspx" class="active">Rebuild Scheduler</a>
+            <a href="IndexStatus.aspx">Index Status</a>
+            <a href="IndexQueueProcess.aspx">Queue Process</a>
+            <a href="/sitecore/admin/">Admin Tools</a>
+        </nav>
     </header>
 
     <div class="wrap">
