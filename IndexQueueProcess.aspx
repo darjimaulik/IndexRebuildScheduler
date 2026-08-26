@@ -52,12 +52,6 @@
         .card .body { padding:14px 16px; }
         .msg { padding:10px 12px; border-radius:8px; background:#eef2ff; color:#233; font-size:12.5px;
                border:1px solid #dbe4ff; margin-bottom:14px; min-height:18px; }
-        .recycle { margin-bottom:14px; font-size:12.5px; color:var(--muted); }
-        .recycle .rec-time { color:var(--fail); font-weight:700; }
-        .recycle.warn { padding:10px 12px; border-radius:8px; background:var(--run-bg);
-                        border:1px solid #f0d9a8; color:#7a4d00; font-weight:600; font-size:13px; }
-        .recycle.crit { padding:10px 12px; border-radius:8px; background:var(--fail-bg);
-                        border:1px solid #f0c9c5; color:var(--fail); font-weight:700; font-size:13px; }
         .top { display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-bottom:20px; }
         @media (max-width:900px){ .top{ grid-template-columns:1fr; } }
         .runrow { border:1px solid var(--line); border-radius:8px; padding:12px; }
@@ -111,16 +105,12 @@
             <div class="sub">Rebuild one index at a time &middot; select from the list, watch the queue drain</div>
         </div>
         <nav>
-            <a href="IndexRebuildScheduler.aspx">Rebuild Scheduler</a>
-            <a href="IndexStatus.aspx">Index Status</a>
-            <a href="IndexQueueProcess.aspx" class="active">Queue Process</a>
-            <a href="/sitecore/admin/">Admin Tools</a>
+            <a href="/sitecore/admin/" class="active">Admin Tools</a>
         </nav>
     </header>
 
     <div class="wrap">
         <div id="message" class="msg">Loading&hellip;</div>
-        <div id="recycle" class="recycle" style="display:none"></div>
 
         <!-- TOP: currently building + queue -->
         <div class="top">
@@ -196,40 +186,11 @@
             if (sec < 60) return sec.toFixed(1) + 's';
             var m = Math.floor(sec/60), s = Math.round(sec%60); return m + 'm ' + s + 's';
         }
-        function fmtCountdown(ms){
-            if (ms < 0) ms = 0;
-            var totalMin = Math.floor(ms/60000);
-            var h = Math.floor(totalMin/60), m = totalMin%60;
-            if (h > 0) return h + 'h ' + m + 'm';
-            var s = Math.floor((ms%60000)/1000);
-            return m + 'm ' + s + 's';
-        }
 
         // ---- top sections (polled) ----
         function render(st){
             serverSkewMs = new Date(st.serverTimeUtc).getTime() - Date.now();
             document.getElementById('message').textContent = st.message || '';
-
-            // scheduled app-pool recycle countdown (persistent line -> banner under threshold)
-            var recEl = document.getElementById('recycle');
-            if (st.recycleAtUtc) {
-                var msLeft = new Date(st.recycleAtUtc).getTime() - (Date.now() + serverSkewMs);
-                var minsLeft = msLeft / 60000;
-                var warnAt = (st.recycleWarnMinutes != null) ? st.recycleWarnMinutes : 15;
-                var srcHtml = st.recycleSource ? (' &mdash; ' + esc(st.recycleSource)) : '';
-                recEl.style.display = '';
-                if (minsLeft <= warnAt) {
-                    recEl.className = 'recycle ' + (minsLeft <= 5 ? 'crit' : 'warn');
-                    recEl.innerHTML = '&#9888; App-pool recycle in <span class="rec-time">' +
-                        esc(fmtCountdown(msLeft)) + '</span> - the queue and board will reset. Finish now or re-queue afterwards.';
-                } else {
-                    recEl.className = 'recycle';
-                    recEl.innerHTML = 'Next app-pool recycle: in <span class="rec-time">' +
-                        esc(fmtCountdown(msLeft)) + '</span> (approx' + srcHtml + ').';
-                }
-            } else {
-                recEl.style.display = 'none';
-            }
 
             var running = st.jobs.filter(function(j){ return j.status === 'Running'; });
             var queued  = st.jobs.filter(function(j){ return j.status === 'Queued'; });

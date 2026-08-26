@@ -2,9 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Web;
@@ -432,11 +430,6 @@ public partial class IndexQueueProcess : Page
         HashSet<string> rebuilding = _GetRebuildingNames();
         _ReconcileExternal(rebuilding);
 
-        // Resolve/compute the recycle time OUTSIDE the Gate lock so the one-time IIS read never
-        // blocks the queue lock. RecycleSourceLabel is set by the resolution inside _NextRecycleUtc.
-        string recycleAtUtc = _NextRecycleUtc()?.ToString("o");
-        string recycleSource = RecycleSourceLabel;
-
         lock (Gate)
         {
             List<Dictionary<string, object>> jobs = Jobs.Select(j => new Dictionary<string, object>(j)).ToList();
@@ -448,9 +441,6 @@ public partial class IndexQueueProcess : Page
                 anyRebuildRunning = rebuilding.Count > 0,
                 message = _GetMsg(),
                 serverTimeUtc = DateTime.UtcNow.ToString("o"),
-                recycleAtUtc,
-                recycleWarnMinutes = RecycleWarnMinutes,
-                recycleSource,
                 jobs
             };
         }
@@ -804,226 +794,6 @@ public partial class IndexQueueProcess : Page
     }
 
     private static string _Enc(string s) => HttpUtility.HtmlEncode(s ?? "");
-
-    // =====================================================================================
-    //  App-pool recycle warning.
-    //  The next recycle time is read ONCE per app domain from the live IIS app-pool config
-    //  (Microsoft.Web.Administration via reflection — no compile-time dependency, no web.config
-    //  change) and cached in statics for the life of the worker process. That is the right
-    //  lifetime: a recycle ends the process and clears the cache. If the IIS read is unavailable
-    //  (assembly missing, or the pool identity cannot read applicationHost.config) it falls back
-    //  to the RecycleSchedule constant below.
-    //
-    //  Only "regular interval" and "specific times" recycles are predictable; memory-limit,
-    //  request-count, config/bin-change and manual (iisreset) recycles give no advance notice.
-    // =====================================================================================
-
-    // Fallback only — used when the live IIS config cannot be read. Server-local 24-hour "HH:mm".
-    private static readonly string[] RecycleSchedule = { "03:00" };
-    private const int RecycleWarnMinutes = 15;
-
-    private static readonly object RecycleGate = new();
-    private static bool RecycleResolved;
-    private static int RecycleIntervalMinutes;                 // 0 = no interval recycle
-    private static List<TimeSpan> RecycleTimes = new();        // specific times of day
-    private static string RecycleSourceLabel = "configured schedule";
-    private static DateTime WorkerStartUtc;
-
-    /// <summary>
-    /// Resolves the recycle configuration once per app domain: the live IIS app-pool settings when
-    /// readable, otherwise the <see cref="RecycleSchedule"/> fallback. Cached for the process life.
-    /// </summary>
-    private static void _EnsureRecycleResolved()
-    {
-        if (RecycleResolved)
-        {
-            return;
-        }
-
-        lock (RecycleGate)
-        {
-            if (RecycleResolved)
-            {
-                return;
-            }
-
-            try
-            {
-                WorkerStartUtc = Process.GetCurrentProcess().StartTime.ToUniversalTime();
-            }
-            catch
-            {
-                WorkerStartUtc = DateTime.UtcNow; // extremely unlikely; keeps interval math sane
-            }
-
-            if (_TryReadIisRecycle(out int intervalMinutes, out List<TimeSpan> times))
-            {
-                RecycleIntervalMinutes = intervalMinutes;
-                RecycleTimes = times;
-                RecycleSourceLabel = "IIS config";
-            }
-            else
-            {
-                RecycleIntervalMinutes = 0;
-                RecycleTimes = _ParseTimes(RecycleSchedule);
-                RecycleSourceLabel = "configured schedule";
-            }
-
-            RecycleResolved = true;
-        }
-    }
-
-    /// <summary>
-    /// Reads the current app pool's periodic-restart interval and specific times from IIS via
-    /// reflection into Microsoft.Web.Administration. Returns false (caller falls back) on any
-    /// failure: missing assembly, no permission to read applicationHost.config, pool not found, or
-    /// an unexpected object model.
-    /// </summary>
-    private static bool _TryReadIisRecycle(out int intervalMinutes, out List<TimeSpan> times)
-    {
-        intervalMinutes = 0;
-        times = new List<TimeSpan>();
-
-        string poolName = Environment.GetEnvironmentVariable("APP_POOL_ID");
-        if (string.IsNullOrEmpty(poolName))
-        {
-            return false;
-        }
-
-        object serverManager = null;
-        try
-        {
-            string windir = Environment.GetEnvironmentVariable("windir");
-            string dll = Path.Combine(windir ?? "", "System32", "inetsrv", "Microsoft.Web.Administration.dll");
-            Assembly asm = Assembly.LoadFrom(dll);
-
-            Type smType = asm.GetType("Microsoft.Web.Administration.ServerManager");
-            if (smType == null)
-            {
-                return false;
-            }
-
-            serverManager = Activator.CreateInstance(smType);
-            object pools = smType.GetProperty("ApplicationPools")?.GetValue(serverManager);
-            if (pools == null)
-            {
-                return false;
-            }
-
-            object pool = null;
-            foreach (object candidate in (System.Collections.IEnumerable)pools)
-            {
-                string name = candidate.GetType().GetProperty("Name")?.GetValue(candidate) as string;
-                if (string.Equals(name, poolName, StringComparison.OrdinalIgnoreCase))
-                {
-                    pool = candidate;
-                    break;
-                }
-            }
-
-            if (pool == null)
-            {
-                return false;
-            }
-
-            object recycling = pool.GetType().GetProperty("Recycling")?.GetValue(pool);
-            object periodic = recycling?.GetType().GetProperty("PeriodicRestart")?.GetValue(recycling);
-            if (periodic == null)
-            {
-                return false;
-            }
-
-            if (periodic.GetType().GetProperty("Time")?.GetValue(periodic) is TimeSpan interval)
-            {
-                intervalMinutes = (int)Math.Round(interval.TotalMinutes);
-            }
-
-            if (periodic.GetType().GetProperty("Schedule")?.GetValue(periodic) is System.Collections.IEnumerable scheduleItems)
-            {
-                foreach (object item in scheduleItems)
-                {
-                    if (item.GetType().GetProperty("Time")?.GetValue(item) is TimeSpan tod)
-                    {
-                        times.Add(tod);
-                    }
-                }
-            }
-
-            // A pool with neither an interval nor specific times has no predictable recycle.
-            return intervalMinutes > 0 || times.Count > 0;
-        }
-        catch
-        {
-            return false; // fall back to the constant
-        }
-        finally
-        {
-            (serverManager as IDisposable)?.Dispose();
-        }
-    }
-
-    /// <summary>Parses "HH:mm" fallback entries into times of day, skipping malformed values.</summary>
-    private static List<TimeSpan> _ParseTimes(string[] entries)
-    {
-        List<TimeSpan> times = new();
-        if (entries == null)
-        {
-            return times;
-        }
-
-        foreach (string entry in entries)
-        {
-            if (DateTime.TryParseExact(entry?.Trim(), new[] { "HH:mm", "H:mm" },
-                    CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsed))
-            {
-                times.Add(parsed.TimeOfDay);
-            }
-        }
-
-        return times;
-    }
-
-    /// <summary>
-    /// The next app-pool recycle time (UTC), or null when nothing predictable is configured.
-    /// Resolves the source once, then computes cheaply on every call.
-    /// </summary>
-    private static DateTime? _NextRecycleUtc()
-    {
-        _EnsureRecycleResolved();
-        return _ComputeNextRecycleUtc(RecycleIntervalMinutes, RecycleTimes);
-    }
-
-    /// <summary>Earliest future recycle among the interval (from worker start) and the daily times.</summary>
-    private static DateTime? _ComputeNextRecycleUtc(int intervalMinutes, List<TimeSpan> times)
-    {
-        DateTime? next = null;
-
-        if (intervalMinutes > 0)
-        {
-            next = WorkerStartUtc.AddMinutes(intervalMinutes);
-        }
-
-        if (times != null && times.Count > 0)
-        {
-            DateTime nowLocal = DateTime.Now;
-            foreach (TimeSpan tod in times)
-            {
-                DateTime candidateLocal = nowLocal.Date.Add(tod);
-                if (candidateLocal <= nowLocal)
-                {
-                    candidateLocal = candidateLocal.AddDays(1); // today's slot has passed
-                }
-
-                DateTime candidateUtc = candidateLocal.ToUniversalTime();
-                if (next == null || candidateUtc < next.Value)
-                {
-                    next = candidateUtc;
-                }
-            }
-        }
-
-        return next;
-    }
 
     /// <summary>
     /// Row DTO for the detail table. Uses <c>get; set;</c> rather than the standard's preferred
